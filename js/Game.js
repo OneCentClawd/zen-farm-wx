@@ -4,8 +4,11 @@
 
 import Renderer from './render/Renderer.js';
 import UIManager from './ui/UIManager.js';
-import { loadGame, saveGame, createNewGame } from './core/Storage.js';
-import { fetchWeather, DEFAULT_WEATHER } from './core/Environment.js';
+import { loadOrCreateGame, saveGame, getOfflineHours, cacheWeather, getCachedWeather } from './core/Storage.js';
+import { fetchWeather, DEFAULT_WEATHER, updateSoilMoisture } from './core/Environment.js';
+import { plantSeed, waterPlot, harvestPlot, removePlant, installShelter, removeShelter, installDehumidifier, removeDehumidifier, updatePlot, createPlot } from './core/GameData.js';
+import { getCurrentStage, getPlantEmoji } from './core/Plant.js';
+import { PlantType, PLANT_CONFIGS } from './core/PlantTypes.js';
 
 export default class Game {
   constructor() {
@@ -35,27 +38,56 @@ export default class Game {
     // 时间
     this.lastTime = 0;
     this.running = false;
+    
+    // 自动保存间隔（30秒）
+    this.autoSaveInterval = 30000;
+    this.lastSaveTime = 0;
+    
+    // 天气更新间隔（30分钟）
+    this.weatherUpdateInterval = 30 * 60 * 1000;
+    this.lastWeatherUpdate = 0;
   }
   
   /**
    * 启动游戏
    */
-  start() {
+  async start() {
     console.log('🌿 佛系农场启动！');
+    console.log(`屏幕: ${this.screenWidth}x${this.screenHeight}, DPR: ${this.pixelRatio}`);
     
     // 加载存档
-    this.gameData = loadGame() || createNewGame();
+    this.gameData = loadOrCreateGame();
+    
+    // 处理离线时间
+    const offlineHours = getOfflineHours(this.gameData);
+    if (offlineHours > 0) {
+      console.log(`📴 离线 ${offlineHours.toFixed(1)} 小时`);
+      this.processOffline(offlineHours);
+    }
     
     // 绑定触摸事件
     this.bindEvents();
     
     // 获取天气
-    this.updateWeather();
+    await this.updateWeather();
     
     // 开始游戏循环
     this.running = true;
     this.lastTime = Date.now();
     this.gameLoop();
+  }
+  
+  /**
+   * 处理离线时间
+   */
+  processOffline(hours) {
+    const plot = this.getCurrentPlot();
+    if (plot && plot.plant) {
+      const updatedPlot = updatePlot(plot, this.weather, hours);
+      this.gameData.plots[this.currentPlotIndex] = updatedPlot;
+      this.save();
+      console.log(`🌱 模拟离线生长 ${hours.toFixed(1)} 小时`);
+    }
   }
   
   /**
@@ -82,7 +114,7 @@ export default class Game {
     const deltaTime = (now - this.lastTime) / 1000;
     this.lastTime = now;
     
-    this.update(deltaTime);
+    this.update(deltaTime, now);
     this.render(deltaTime);
     
     requestAnimationFrame(() => this.gameLoop());
@@ -91,8 +123,24 @@ export default class Game {
   /**
    * 更新逻辑
    */
-  update(deltaTime) {
-    // TODO: 植物生长等逻辑
+  update(deltaTime, now) {
+    // 自动保存
+    if (now - this.lastSaveTime > this.autoSaveInterval) {
+      this.save();
+      this.lastSaveTime = now;
+    }
+    
+    // 天气更新
+    if (now - this.lastWeatherUpdate > this.weatherUpdateInterval) {
+      this.updateWeather();
+    }
+    
+    // 土壤湿度自然变化（每帧微量变化）
+    const plot = this.getCurrentPlot();
+    if (plot) {
+      const hoursPassed = deltaTime / 3600;
+      plot.soilMoisture = updateSoilMoisture(plot.soilMoisture, this.weather, hoursPassed, false);
+    }
   }
   
   /**
@@ -103,11 +151,12 @@ export default class Game {
     const plot = this.getCurrentPlot();
     
     this.renderer.clear();
-    this.renderer.drawSky(hour);
+    this.renderer.drawSky(hour, this.weather);
+    this.renderer.drawWeather(this.weather, deltaTime);
     this.renderer.drawSoil(plot ? plot.soilMoisture : 50);
     
     if (plot && plot.plant) {
-      this.renderer.drawPlant(plot.plant);
+      this.renderer.drawPlant(plot.plant, deltaTime);
     } else {
       this.renderer.drawEmptyPlot();
     }
@@ -128,7 +177,17 @@ export default class Game {
    */
   async updateWeather() {
     try {
+      // 先检查缓存
+      const cached = getCachedWeather();
+      if (cached) {
+        this.weather = cached;
+        console.log('🌤️ 使用缓存天气');
+        return;
+      }
+      
       this.weather = await fetchWeather();
+      cacheWeather(this.weather);
+      this.lastWeatherUpdate = Date.now();
       console.log('🌤️ 天气更新:', this.weather);
     } catch (e) {
       console.error('天气获取失败:', e);
@@ -151,16 +210,12 @@ export default class Game {
     const plot = this.getCurrentPlot();
     if (!plot || plot.plant) return;
     
-    plot.plant = {
-      type: plantType,
-      stage: 0,
-      health: 100,
-      plantedAt: Date.now(),
-      hardMode: hardMode
-    };
-    
+    const newPlot = plantSeed(plot, plantType, hardMode);
+    this.gameData.plots[this.currentPlotIndex] = newPlot;
     this.save();
-    console.log(`🌱 种植: ${plantType}${hardMode ? ' (硬核)' : ''}`);
+    
+    const config = PLANT_CONFIGS[plantType];
+    console.log(`🌱 种植: ${config.name}${hardMode ? ' (硬核)' : ''}`);
   }
   
   /**
@@ -170,7 +225,8 @@ export default class Game {
     const plot = this.getCurrentPlot();
     if (!plot) return;
     
-    plot.soilMoisture = Math.min(100, (plot.soilMoisture || 50) + 20);
+    const newPlot = waterPlot(plot);
+    this.gameData.plots[this.currentPlotIndex] = newPlot;
     this.save();
     console.log('💧 浇水完成');
   }
@@ -182,17 +238,81 @@ export default class Game {
     const plot = this.getCurrentPlot();
     if (!plot || !plot.plant) return;
     
-    if (plot.plant.stage >= 3) {
-      console.log(`🌾 收获: ${plot.plant.type}`);
-      plot.plant = null;
+    const result = harvestPlot(plot);
+    if (result.harvested) {
+      this.gameData.plots[this.currentPlotIndex] = result.plot;
+      this.gameData.totalHarvests = (this.gameData.totalHarvests || 0) + 1;
       this.save();
+      console.log(`🌾 收获成功！总收获: ${this.gameData.totalHarvests}`);
     } else {
       console.log('⚠️ 植物还没成熟');
     }
   }
   
   /**
-   * 获取 UI 管理器（供外部调用）
+   * 挖除植物
+   */
+  remove() {
+    const plot = this.getCurrentPlot();
+    if (!plot || !plot.plant) return;
+    
+    const newPlot = removePlant(plot);
+    this.gameData.plots[this.currentPlotIndex] = newPlot;
+    this.save();
+    console.log('🗑️ 植物已移除');
+  }
+  
+  /**
+   * 切换雨棚
+   */
+  toggleShelter() {
+    const plot = this.getCurrentPlot();
+    if (!plot) return;
+    
+    const newPlot = plot.hasShelter ? removeShelter(plot) : installShelter(plot);
+    this.gameData.plots[this.currentPlotIndex] = newPlot;
+    this.save();
+    console.log(newPlot.hasShelter ? '🏠 安装雨棚' : '🏠 移除雨棚');
+  }
+  
+  /**
+   * 切换除湿器
+   */
+  toggleDehumidifier() {
+    const plot = this.getCurrentPlot();
+    if (!plot) return;
+    
+    const newPlot = plot.hasDehumidifier ? removeDehumidifier(plot) : installDehumidifier(plot);
+    this.gameData.plots[this.currentPlotIndex] = newPlot;
+    this.save();
+    console.log(newPlot.hasDehumidifier ? '💨 安装除湿器' : '💨 移除除湿器');
+  }
+  
+  /**
+   * 切换地块
+   */
+  switchPlot(direction) {
+    const total = this.gameData.plots.length;
+    if (direction > 0) {
+      this.currentPlotIndex = (this.currentPlotIndex + 1) % total;
+    } else {
+      this.currentPlotIndex = (this.currentPlotIndex - 1 + total) % total;
+    }
+    console.log(`📍 切换到地块 ${this.currentPlotIndex + 1}/${total}`);
+  }
+  
+  /**
+   * 添加新地块
+   */
+  addPlot() {
+    this.gameData.plots.push(createPlot());
+    this.currentPlotIndex = this.gameData.plots.length - 1;
+    this.save();
+    console.log(`📍 新增地块，共 ${this.gameData.plots.length} 个`);
+  }
+  
+  /**
+   * 获取 UI 管理器
    */
   getUI() {
     return this.ui;
